@@ -4,14 +4,17 @@ Uses Gamma API (market discovery, no auth) and py-clob-client (CLOB trading).
 
 Quirks handled:
 - neg-risk markets filtered (unsellable tokens)
-- FOK fails on thin markets -> fallback to GTC limit crossing spread
+- Maker-first strategy: GTC limit at best_bid + 0.01, poll 60 s, cancel + re-post once if unfilled
+- FOK taker only when market closes < 5 min AND edge > 2x MIN_EDGE
 - Token IDs from Gamma clobTokenIds, not CLOB
 - Minimum order: 5 shares
 """
 
 from __future__ import annotations
 import logging
-from typing import Optional
+import time
+from datetime import datetime, timezone
+from typing import Optional, Tuple
 
 import requests
 from py_clob_client.client import ClobClient
@@ -22,6 +25,71 @@ import config
 from exchange_base import Exchange, MarketInfo, OrderResult
 
 log = logging.getLogger(__name__)
+
+_TICK_SIZE = 0.01
+_FILL_TIMEOUT = 60    # seconds to wait before cancelling
+_FILL_POLL = 5        # seconds between get_order polls
+
+
+def _minutes_to_close(end_date: str) -> float:
+    """Return minutes until market closes; float('inf') if unparseable."""
+    if not end_date:
+        return float("inf")
+    for fmt in (
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%dT%H:%M:%S+00:00",
+        "%Y-%m-%d",
+    ):
+        try:
+            close = datetime.strptime(end_date, fmt).replace(tzinfo=timezone.utc)
+            return (close - datetime.now(timezone.utc)).total_seconds() / 60.0
+        except ValueError:
+            continue
+    return float("inf")
+
+
+def _get_book_top(client: ClobClient, token_id: str) -> Tuple[float, float]:
+    """Return (best_bid, best_ask) from the order book, or (0.0, 1.0) on failure."""
+    try:
+        book = client.get_order_book(token_id)
+        bids = getattr(book, "bids", []) or []
+        asks = getattr(book, "asks", []) or []
+
+        def _prices(levels: list) -> list[float]:
+            out = []
+            for lvl in levels:
+                if isinstance(lvl, (list, tuple)):
+                    out.append(float(lvl[0]))
+                else:
+                    out.append(float(getattr(lvl, "price", 0)))
+            return [p for p in out if p > 0]
+
+        bid_prices = _prices(bids)
+        ask_prices = _prices(asks)
+        best_bid = max(bid_prices) if bid_prices else 0.0
+        best_ask = min(ask_prices) if ask_prices else 1.0
+        return best_bid, best_ask
+    except Exception as exc:
+        log.debug("get_book_top failed: %s", exc)
+        return 0.0, 1.0
+
+
+def _wait_for_fill(client: ClobClient, order_id: str) -> bool:
+    """Poll get_order() every _FILL_POLL seconds for up to _FILL_TIMEOUT. Returns True if filled."""
+    deadline = time.monotonic() + _FILL_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            order = client.get_order(order_id)
+            status = str(getattr(order, "status", "")).upper()
+            if status in ("MATCHED", "FILLED"):
+                return True
+            if status in ("CANCELED", "CANCELLED"):
+                return False
+        except Exception as exc:
+            log.debug("get_order(%s) error: %s", order_id, exc)
+        time.sleep(_FILL_POLL)
+    return False
 
 
 class PolymarketExchange(Exchange):
@@ -104,7 +172,8 @@ class PolymarketExchange(Exchange):
             return market.yes_price if side == "YES" else market.no_price
 
     def place_order(self, market: MarketInfo, side: str,
-                    amount_usd: float, dry_run: bool = True) -> OrderResult:
+                    amount_usd: float, dry_run: bool = True,
+                    ai_prob: float = 0.0) -> OrderResult:
         tid = market.yes_token_id if side == "YES" else market.no_token_id
         price = market.yes_price if side == "YES" else market.no_price
 
@@ -116,9 +185,21 @@ class PolymarketExchange(Exchange):
                                filled_size=amount_usd / price if price > 0 else 0)
 
         client = self._get_client()
-        # Try FOK
+
+        # Taker (FOK) only when market closes imminently AND edge is very large
+        mins_left = _minutes_to_close(market.end_date)
+        edge = abs(ai_prob - price) if ai_prob > 0 else 0.0
+        if mins_left < 5 and edge > 2 * config.MIN_EDGE:
+            log.info("Poly taker FOK: %.1f min to close, edge=%.1f%%",
+                     mins_left, edge * 100)
+            return self._place_fok(client, tid, amount_usd)
+
+        return self._place_maker(client, tid, amount_usd, price, ai_prob)
+
+    def _place_fok(self, client: ClobClient, token_id: str,
+                   amount_usd: float) -> OrderResult:
         try:
-            mo = MarketOrderArgs(token_id=tid, amount=round(amount_usd, 2),
+            mo = MarketOrderArgs(token_id=token_id, amount=round(amount_usd, 2),
                                  side=BUY, order_type=OrderType.FOK)
             signed = client.create_market_order(mo)
             resp = client.post_order(signed, OrderType.FOK)
@@ -126,29 +207,74 @@ class PolymarketExchange(Exchange):
                                order_id=str(resp.get("orderID", "")),
                                raw_response=resp)
         except Exception as exc:
-            log.warning("Poly FOK failed (%s), trying GTC", exc)
+            return OrderResult(success=False, exchange="polymarket", error=str(exc))
 
-        # Fallback GTC
+    def _place_maker(self, client: ClobClient, token_id: str,
+                     amount_usd: float, ref_price: float,
+                     ai_prob: float, _is_retry: bool = False) -> OrderResult:
+        """Post a GTC maker order at best_bid + tick, poll 60 s, cancel + re-post once if needed."""
+        best_bid, best_ask = _get_book_top(client, token_id)
+        if best_bid <= 0:
+            return OrderResult(success=False, exchange="polymarket",
+                               error="Empty order book")
+
+        maker_price = round(best_bid + _TICK_SIZE, 2)
+        # Ensure order stays below the ask so it rests as a maker
+        if maker_price >= best_ask:
+            maker_price = round(best_ask - _TICK_SIZE, 2)
+        maker_price = min(max(maker_price, 0.01), 0.99)
+
+        shares = amount_usd / maker_price
+        if shares < 5:
+            return OrderResult(success=False, exchange="polymarket",
+                               error="Below 5-share minimum")
+
         try:
-            best = self.get_best_price(market, side)
-            if best <= 0:
-                return OrderResult(success=False, exchange="polymarket",
-                                   error="No price")
-            cross = min(best + 0.01, 0.99)
-            shares = amount_usd / cross
-            if shares < 5:
-                return OrderResult(success=False, exchange="polymarket",
-                                   error="Below 5-share minimum")
-            order = OrderArgs(token_id=tid, price=round(cross, 3),
+            order = OrderArgs(token_id=token_id, price=maker_price,
                               size=round(shares, 2), side=BUY)
             signed = client.create_order(order)
             resp = client.post_order(signed, OrderType.GTC)
-            return OrderResult(success=True, exchange="polymarket",
-                               order_id=str(resp.get("orderID", "")),
-                               filled_price=cross, filled_size=shares,
-                               raw_response=resp)
         except Exception as exc:
             return OrderResult(success=False, exchange="polymarket", error=str(exc))
+
+        order_id = str(resp.get("orderID", ""))
+        if not order_id:
+            return OrderResult(success=False, exchange="polymarket",
+                               error="No order ID returned")
+
+        log.info("Poly GTC maker: %s @ %.3f x %.1f shares", order_id, maker_price, shares)
+
+        if _wait_for_fill(client, order_id):
+            log.info("Poly order %s filled", order_id)
+            return OrderResult(success=True, exchange="polymarket",
+                               order_id=order_id, filled_price=maker_price,
+                               filled_size=shares, raw_response=resp)
+
+        # Not filled — cancel
+        log.info("Poly order %s unfilled after %ds, cancelling", order_id, _FILL_TIMEOUT)
+        try:
+            client.cancel(order_id)
+        except Exception as exc:
+            log.warning("Poly cancel %s failed: %s", order_id, exc)
+
+        if _is_retry:
+            return OrderResult(success=False, exchange="polymarket",
+                               error="Not filled after re-post")
+
+        # Re-post once only if edge is still present at the updated book price
+        fresh_bid, _ = _get_book_top(client, token_id)
+        fresh_price = fresh_bid if fresh_bid > 0 else ref_price
+        # If ai_prob not provided, assume edge persists (can't verify without it)
+        fresh_edge = abs(ai_prob - fresh_price) if ai_prob > 0 else config.MIN_EDGE + 1e-9
+
+        if fresh_edge <= config.MIN_EDGE:
+            log.info("Poly edge gone (%.1f%%), walking away", fresh_edge * 100)
+            return OrderResult(success=False, exchange="polymarket",
+                               error="Edge gone after timeout")
+
+        log.info("Poly re-posting at updated book (edge=%.1f%%)", fresh_edge * 100)
+        return self._place_maker(client, token_id, amount_usd, ref_price,
+                                 ai_prob, _is_retry=True)
 
     def cancel_all(self) -> bool:
         if not self.is_configured():

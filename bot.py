@@ -124,6 +124,7 @@ def execute_trades(exchange: Exchange, opportunities: list[dict]) -> int:
 
         result: OrderResult = exchange.place_order(
             mkt, side, size_usd, dry_run=config.DRY_RUN,
+            ai_prob=opp["ai_prob"],
         )
 
         if result.success:

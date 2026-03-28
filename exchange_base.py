@@ -82,8 +82,13 @@ class Exchange(ABC):
         side: str,
         amount_usd: float,
         dry_run: bool = True,
+        ai_prob: float = 0.0,
     ) -> OrderResult:
-        """Place a buy order.  side is 'YES' or 'NO'."""
+        """Place a buy order.  side is 'YES' or 'NO'.
+
+        ai_prob: AI-estimated probability [0,1]; used to re-check edge after
+        a maker order times out before deciding whether to re-post or walk away.
+        """
 
     @abstractmethod
     def cancel_all(self) -> bool:
