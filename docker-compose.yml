@@ -1,0 +1,36 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: sniper_redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+  bot:
+    build: .
+    container_name: sniper_bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - redis
+    volumes:
+      # Mount Kalshi key file if present (path must match KALSHI_PRIVATE_KEY_PATH in .env)
+      - ./kalshi_private_key.pem:/app/kalshi_private_key.pem:ro
+
+  dashboard:
+    build: .
+    container_name: sniper_dashboard
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - REDIS_URL=redis://redis:6379
+    command: ["streamlit", "run", "dashboard.py", "--server.port=8501", "--server.address=0.0.0.0"]
+    ports:
+      - "8501:8501"
+    depends_on:
+      - redis
+
+volumes:
+  redis_data:
